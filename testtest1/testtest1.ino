@@ -1,41 +1,10 @@
 #include <ECE3.h>
 
 // ========================================
-// VERSION 10
+// VERSION 13 -- conservative reliability test
+// Based on V10; preserves raw IR thresholds and motor wiring.
+// Boost disabled by default. Tune on the actual car before enabling.
 // ========================================
-//
-// Check this line is in the file you flash.
-// The first version had STRAIGHT_SPEED 112;
-// this one has 170.
-//
-// Search "FIX 1" ... "FIX 13" for each change.
-//
-// MAIN KNOBS
-//
-// Faster / slower overall:
-//   CRUISE_SPEED, BEND_SPEED, CORNER_SPEED
-// Straight-line boost:
-//   STRAIGHT_SPEED
-// LED never lights on straights:
-//   raise STRAIGHT_ENTER_ERROR (0.40 -> 0.50)
-//   and STRAIGHT_MAX_ERROR (0.55 -> 0.70)
-// Brakes too much:
-//   raise ENTRY_BRAKE_MIN_EXCESS (30 -> 45)
-//   raise FAST_SHARP_ERROR (0.65 -> 0.85)
-// Runs past sharp turns:
-//   lower STRAIGHT_SPEED, or make
-//   ENTRY_BRAKE_BASE more negative
-// Flies off coming OUT of a turn:
-//   raise STRAIGHT_AFTER_SHARP_MS
-// Flies off at the end of a long straight
-// (T6, T5):
-//   lower STRAIGHT_BOOST_CM
-// Too little boost on the long straight:
-//   raise STRAIGHT_BOOST_CM
-// Slides past the black block:
-//   raise MARKER_BRAKE_PWM
-// Backs up at the black block:
-//   lower MARKER_BRAKE_PWM
 
 // ========================================
 // MOTOR PINS
@@ -66,22 +35,27 @@ const int mx_spd = 254;
 // false = regular track
 // true = extra-credit long straight
 const bool EXTRA_CREDIT_MODE = false;
+const bool ENABLE_BOOST = false;
+const bool DEBUG_IR = false;
+const int MARKER_RAW = 1800; // Measure on your car.
+const int LINE_LOST_RAW = 250;
+const int LINE_GOOD_RAW = 350;
 
 const int STRAIGHT_SPEED =
     EXTRA_CREDIT_MODE ? 190 : 170;
 
 const int CRUISE_SPEED =
-    EXTRA_CREDIT_MODE ? 125 : 120;
+    EXTRA_CREDIT_MODE ? 110 : 100;
 
-const int BEND_SPEED = 95;
-const int EARLY_BRAKE_SPEED = 78;
-const int CORNER_SPEED = 58;
-const int HARD_EXIT_SPEED = 100;
-const int LOST_SPEED = 75;
+const int BEND_SPEED = 82;
+const int EARLY_BRAKE_SPEED = 70;
+const int CORNER_SPEED = 60;
+const int HARD_EXIT_SPEED = 72;
+const int LOST_SPEED = 65;
 
 // Accelerate by 0.50 PWM per millisecond.
 // Reduce commanded PWM immediately.
-const float ACCEL_PWM_PER_MS = 0.50f;
+const float ACCEL_PWM_PER_MS = 0.25f;
 
 float smooth_base_spd = 60.0f;
 unsigned long last_speed_step = 0;
@@ -107,7 +81,7 @@ unsigned long last_hard_corner = 0;
 unsigned long straight_since = 0;
 
 // Prevent acceleration between sharp turns.
-const unsigned long HARD_CORNER_GUARD_MS = 175;
+const unsigned long HARD_CORNER_GUARD_MS = 450;
 
 // Confirm centered and stable tracking.
 const unsigned long STRAIGHT_CONFIRM_MS = 75;
@@ -129,14 +103,14 @@ const unsigned long STRAIGHT_CONFIRM_MS = 75;
 // Negative = reverse thrust while braking.
 const int ENTRY_BRAKE_BASE = -60;
 const float ENTRY_BRAKE_MS_PER_PWM = 1.5f;
-const unsigned long ENTRY_BRAKE_MAX_MS = 150;
+const unsigned long ENTRY_BRAKE_MAX_MS = 80;
 
 // FIX 4: brake less often.
 // Only brake when the car is at least this
 // many PWM faster than CORNER_SPEED, so it
 // fires coming off a straight but not on
 // every wobble inside a turn.
-const float ENTRY_BRAKE_MIN_EXCESS = 30.0f;
+const float ENTRY_BRAKE_MIN_EXCESS = 20.0f;
 
 // After one brake, wait this long before
 // another is allowed.
@@ -174,7 +148,7 @@ const unsigned long STRAIGHT_AFTER_SHARP_MS = 600;
 //
 // The T5-T6 straight is about 100 cm.
 
-const float STRAIGHT_BOOST_CM = 45.0f;
+const float STRAIGHT_BOOST_CM = 25.0f;
 
 // 360 ticks per turn of a 7 cm wheel.
 const float TICKS_PER_CM = 16.4f;
@@ -199,13 +173,13 @@ const float SPEED_LAG_MS = 120.0f;
 // FIX 9: reverse thrust added while the line
 // is lost and the car is still moving fast.
 // Set to 0 to disable.
-const int LOST_BRAKE_PWM = 130;
+const int LOST_BRAKE_PWM = 105;
 
 // FIX 10: early sharp-turn trigger at speed.
 // "Fast" = this many PWM above CORNER_SPEED.
-const float FAST_SHARP_EXCESS = 60.0f;
+const float FAST_SHARP_EXCESS = 25.0f;
 const float FAST_SHARP_ERROR = 0.65f;
-const int FAST_SHARP_LOOPS = 3;
+const int FAST_SHARP_LOOPS = 2;
 
 int fast_count = 0;
 
@@ -322,11 +296,11 @@ const unsigned long BRAKE_MS = 100;
 // stopped (or the time limit runs out). Then
 // the usual pause and U-turn follow.
 
-const int MARKER_BRAKE_PWM = 150;
+const int MARKER_BRAKE_PWM = 110;
 const unsigned long MARKER_BRAKE_MAX_MS = 250;
 
 // Only brake if arriving faster than this.
-const float MARKER_BRAKE_MIN_SPEED = 70.0f;
+const float MARKER_BRAKE_MIN_SPEED = 65.0f;
 
 // Encoder check: every WINDOW ms, the car is
 // "stopped" if both wheels together moved
@@ -405,6 +379,22 @@ int turn_direction = 1;
 unsigned long brake_start = 0;
 unsigned long turn_start = 0;
 unsigned long turn_end = 0;
+unsigned long post_center_since = 0;
+unsigned long post_search_start = 0;
+unsigned long post_dark_start = 0;
+unsigned long slow_until = 0;
+unsigned long last_unsettled = 0;
+unsigned long lost_since = 0;
+unsigned long lost_brake_start = 0;
+unsigned long lost_brake_window = 0;
+unsigned long lost_brake_ticks = 0;
+unsigned long lost_brake_prev = 0;
+bool loss_active = false;
+bool loss_braking = false;
+int search_dir = 1;
+unsigned long search_start_ticks = 0;
+unsigned long search_start_time = 0;
+int search_phase = 0;
 
 // 0 = normal finish
 // 1 = encoder target reached
@@ -541,6 +531,14 @@ void execute_uturn(unsigned long now) {
     state = AFTER_TURN;
     returning = true;
     turn_end = now;
+    post_center_since = 0;
+    post_search_start = 0;
+    post_dark_start = 0;
+    loss_active = false;
+    loss_braking = false;
+    was_straight = false;
+    steer_trim = 0;
+    fast_count = 0;
 
     marker_armed = false;
     clear_count = 0;
@@ -786,6 +784,24 @@ void set_new_wheel_spd() {
 
   float error = position - 3.5f;
   float abs_error = fabsf(error);
+  bool all_dark = min_value > MARKER_RAW;
+  int dark_count = 0;
+  for (int i = 0; i < 8; i++) {
+    if (sensorValues[i] > MARKER_RAW) dark_count++;
+  }
+  if (DEBUG_IR) {
+    static unsigned long last_log = 0;
+    if (now - last_log >= 100) {
+      last_log = now;
+      Serial.print("state="); Serial.print((int)state);
+      Serial.print(" IR=");
+      for (int i = 0; i < 8; i++) {
+        Serial.print(sensorValues[i]); Serial.print(' ');
+      }
+      Serial.print(" err="); Serial.print(error);
+      Serial.print(" base="); Serial.println(smooth_base_spd);
+    }
+  }
 
   // ======================================
   // POST-TURN REACQUISITION
@@ -793,37 +809,70 @@ void set_new_wheel_spd() {
 
   if (state == AFTER_TURN) {
     unsigned long elapsed = now - turn_end;
-
-    if (elapsed < 120) {
+    if (elapsed < 150) {
       stop_wheels();
       return;
     }
-
-    bool usable_line =
-        contrast > 350 &&
-        min_value < 1800;
-
-    if (!usable_line) {
-      if (elapsed < 600) {
-        left_spd = 45;
-        right_spd = 45;
-      }
-      else {
-        stop_with_reason(4);
-      }
-
+    if (elapsed > 2200) {
+      stop_with_reason(4);
       return;
     }
 
-    state = FOLLOWING;
+    // Still over the marker: crawl off it, never accelerate.
+    if (all_dark) {
+      post_center_since = 0;
+      if (!post_dark_start) post_dark_start = now;
+      if (now - post_dark_start > 500) {
+        stop_with_reason(4);
+        return;
+      }
+      left_spd = 50;
+      right_spd = 50;
+      return;
+    }
 
-    prev_error = 0;
-    filtered_derivative = 0;
-    rate_valid = false;
-    slow_valid = false;
+    if (contrast >= LINE_GOOD_RAW) {
+      // Follow at crawl speed until genuinely centered.
+      post_search_start = 0;
+      float c = constrain(38.0f * error, -85.0f, 85.0f);
+      left_spd = (int)(48.0f - c);
+      right_spd = (int)(48.0f + c);
+      if (abs_error < 0.40f) {
+        if (!post_center_since) post_center_since = now;
+        if (now - post_center_since >= 120) {
+          state = FOLLOWING;
+          prev_error = error;
+          filtered_derivative = 0;
+          rate_valid = false;
+          slow_valid = false;
+          smooth_base_spd = 48;
+          lagged_base = 48;
+          last_speed_step = now;
+          last_hard_corner = now;
+          last_unsettled = now;
+          slow_until = now + 850;
+          seen_hard_corner = true;
+          straight_mode = false;
+          straight_since = 0;
+        }
+      } else {
+        post_center_since = 0;
+      }
+      return;
+    }
 
-    smooth_base_spd = 48;
-    last_speed_step = now;
+    // White floor: pivot to find the line, do not drive blind.
+    post_center_since = 0;
+    if (!post_search_start) post_search_start = now;
+    unsigned long t = now - post_search_start;
+    int d = (t < 230 || t >= 690) ? turn_direction : -turn_direction;
+    if (t >= 920) {
+      stop_with_reason(4);
+      return;
+    }
+    left_spd = d * 65;
+    right_spd = -d * 65;
+    return;
   }
 
   // ======================================
@@ -840,7 +889,7 @@ void set_new_wheel_spd() {
     black_count = 0;
   }
   else {
-    if (min_value <= 1800) {
+    if (!all_dark) {
       clear_count++;
 
       if (clear_count >= 10) {
@@ -851,11 +900,11 @@ void set_new_wheel_spd() {
       clear_count = 0;
     }
 
-    if (min_value > 1800 &&
+    if (all_dark &&
         marker_armed) {
       black_count++;
 
-      if (black_count >= 4) {
+      if (black_count >= 2) {
         black_count = 0;
         clear_count = 0;
         marker_armed = false;
@@ -906,81 +955,117 @@ void set_new_wheel_spd() {
     }
   }
 
+  // Do not run normal steering on a black marker, even while
+  // waiting for the second confirmation sample.
+  if (all_dark) {
+    if (marker_armed && !cooldown) {
+      stop_wheels();
+    } else {
+      // Initial starting marker (or marker cooldown).
+      left_spd = 50;
+      right_spd = 50;
+    }
+    smooth_base_spd = 50;
+    last_speed_step = now;
+    rate_valid = false;
+    slow_valid = false;
+    straight_since = 0;
+    straight_mode = false;
+    boosting = false;
+    return;
+  }
+
   // ======================================
   // LOST LINE RECOVERY
   // ======================================
 
-  // Preserve working recovery behavior.
-  if (contrast < 250) {
+  if (contrast < LINE_LOST_RAW ||
+      (loss_active && contrast < LINE_GOOD_RAW)) {
+    unsigned long l, r;
+    read_encoder_counts(l, r);
+    unsigned long ticks = l + r;
+    if (!loss_active) {
+      loss_active = true;
+      lost_since = now;
+      search_dir = last_direction;
+      search_phase = 0;
+      search_start_ticks = ticks;
+      search_start_time = now;
+      loss_braking = lagged_base > 70.0f;
+      lost_brake_start = now;
+      lost_brake_window = now;
+      lost_brake_ticks = ticks;
+      lost_brake_prev = 0xFFFFFFF0UL;
+    }
+    if (now - lost_since > 2500) {
+      stop_with_reason(4);
+      return;
+    }
     straight_mode = false;
     straight_since = 0;
     boosting = false;
-
-    unsigned long lost_dt =
-        now - last_speed_step;
-
-    if (lost_dt > 80) {
-      lost_dt = 80;
-    }
-
-    smooth_base_spd = 55;
+    was_straight = false;
+    smooth_base_spd = 50;
     last_speed_step = now;
-
-    if (max_value > 1500) {
-      if (returning &&
-          now - turn_end < 300) {
-        left_spd = 48;
-        right_spd = 48;
-      }
-      else if (corner_mode) {
-        left_spd =
-            -last_direction * 60;
-
-        right_spd =
-            last_direction * 60;
-      }
-      else {
-        left_spd = 50;
-        right_spd = 50;
-      }
-    }
-    else {
-      left_spd =
-          -last_direction * LOST_SPEED;
-
-      right_spd =
-          last_direction * LOST_SPEED;
-    }
-
-    // FIX 9: the line was lost while the car
-    // was still moving fast. Add reverse
-    // thrust to the recovery until the speed
-    // estimate has come down, so the car
-    // does not coast far off the track.
-    if (lagged_base > (float)CORNER_SPEED) {
-      left_spd -= LOST_BRAKE_PWM;
-      right_spd -= LOST_BRAKE_PWM;
-    }
-
-    prev_error = 0;
-    filtered_derivative = 0;
-
-    // The line will reappear at a new place.
-    // Do not treat that jump as a slope.
+    last_unsettled = now;
+    entry_brake_until = 0;
     rate_valid = false;
     slow_valid = false;
+    prev_error = 0;
+    filtered_derivative = 0;
+    fast_count = 0;
 
-    // FIX 1: recovery is slow or a spin in
-    // place. Let the speed estimate fall so
-    // the brake does not fire again when the
-    // line is found.
-    lagged_base +=
-        (0.5f * (left_spd + right_spd) -
-         lagged_base) *
-        ((float)lost_dt /
-         (SPEED_LAG_MS + (float)lost_dt));
+    if (loss_braking) {
+      // Brake symmetrically before attempting any rotation.
+      left_spd = -LOST_BRAKE_PWM;
+      right_spd = -LOST_BRAKE_PWM;
+      if (now - lost_brake_window >= 15) {
+        unsigned long moved = ticks - lost_brake_ticks;
+        if (moved <= 2 || moved > lost_brake_prev + 1)
+          loss_braking = false;
+        lost_brake_prev = moved;
+        lost_brake_ticks = ticks;
+        lost_brake_window = now;
+      }
+      if (now - lost_brake_start >= 110) loss_braking = false;
+      if (!loss_braking) {
+        stop_wheels();
+        lagged_base = 0;
+        search_start_ticks = ticks;
+        search_start_time = now;
+      }
+      return;
+    }
 
+    // Search about 100 degrees toward the last line, then sweep back.
+    unsigned long limit = (unsigned long)(2.0f * UTURN_TICKS *
+                                        (search_phase == 0 ? 0.56f : 1.12f));
+    if (ticks - search_start_ticks >= limit ||
+        now - search_start_time > (search_phase == 0 ? 850UL : 1600UL)) {
+      if (search_phase != 0) {
+        stop_with_reason(4);
+        return;
+      }
+      search_phase = 1;
+      search_dir = -search_dir;
+      search_start_ticks = ticks;
+      search_start_time = now;
+    }
+    left_spd = -search_dir * LOST_SPEED;
+    right_spd = search_dir * LOST_SPEED;
+    lagged_base = 0;
     return;
+  }
+  if (loss_active) {
+    loss_active = false;
+    loss_braking = false;
+    last_hard_corner = now;
+    seen_hard_corner = true;
+    slow_until = now + 500;
+    rate_valid = false;
+    slow_valid = false;
+    prev_error = error;
+    filtered_derivative = 0;
   }
 
   // ======================================
@@ -1056,6 +1141,11 @@ void set_new_wheel_spd() {
   }
 
   float abs_slow = fabsf(slow_error);
+  // A centered crossing is not equivalent to settled tracking.
+  if (abs_error > 0.45f || fabsf(error_rate) > 3.0f ||
+      contrast < LINE_GOOD_RAW || dark_count >= 6) {
+    last_unsettled = now;
+  }
 
   // ======================================
   // DISCRETE TRACK MODE DETECTION
@@ -1084,7 +1174,9 @@ void set_new_wheel_spd() {
   }
 
   bool sharp_now =
-      abs_error >= 1.20f ||
+      abs_error >= 1.05f ||
+      (fast_now && abs_error > 0.40f && error * error_rate > 0 &&
+       fabsf(error_rate) > 5.0f) ||
       fast_count >= FAST_SHARP_LOOPS ||
       (
         abs_error >= 0.85f &&
@@ -1210,6 +1302,7 @@ void set_new_wheel_spd() {
       DAMPING_CAP
   );
 
+  correction = constrain(correction, -correction_cap, correction_cap);
   correction += damping;
 
   correction = constrain(
@@ -1221,7 +1314,8 @@ void set_new_wheel_spd() {
   // FIX 6: learn the motor trim, but only
   // on straights and only from small errors,
   // so turns do not disturb it.
-  if (track_mode == TRACK_STRAIGHT &&
+  if (track_mode == TRACK_STRAIGHT && straight_mode &&
+      fabsf(error_rate) < 2.0f &&
       dt_s > 0.0f &&
       dt_s < 0.05f) {
     steer_trim += TRIM_GAIN * error * dt_s;
@@ -1258,7 +1352,9 @@ void set_new_wheel_spd() {
   bool stable =
       track_mode != TRACK_SHARP &&
       settled_after_sharp &&
-      contrast > 350 &&
+      contrast > LINE_GOOD_RAW &&
+      now - last_unsettled >= 120 &&
+      fabsf(error_rate) < 3.0f &&
       abs_slow < straight_limit &&
       abs_error < STRAIGHT_SPIKE_ERROR;
 
@@ -1311,7 +1407,7 @@ void set_new_wheel_spd() {
         );
 
     boosting =
-        sharp_since_uturn &&
+        ENABLE_BOOST && sharp_since_uturn &&
         enc_sum - boost_start_ticks <
         boost_limit;
   }
@@ -1326,7 +1422,7 @@ void set_new_wheel_spd() {
     // Immediate slowdown for sharp corners.
     target_base = CORNER_SPEED;
   }
-  else if (straight_mode) {
+  else if (straight_mode && !bend_now) {
     // FIX 7: confirmed straight wins over a
     // momentary BEND, so one noisy reading
     // cannot knock the speed down.
@@ -1363,6 +1459,16 @@ void set_new_wheel_spd() {
         target_base,
         HARD_EXIT_SPEED
     );
+  }
+
+  // A true speed interlock, independent of instantaneous track mode.
+  if (now - last_unsettled < 160 || now < slow_until) {
+    target_base = min(target_base, HARD_EXIT_SPEED);
+    boosting = false;
+  }
+  if (dark_count >= 6) {
+    target_base = min(target_base, EARLY_BRAKE_SPEED);
+    boosting = false;
   }
 
   // A rapid change in error means the
@@ -1458,6 +1564,13 @@ void set_new_wheel_spd() {
       mx_spd
   );
 
+  if (entry_braking) {
+    // Negative base +/- unrestricted correction can drive one wheel
+    // forward. Brake first; do not let either wheel drive forward.
+    left_spd = constrain(left_spd, -110, 0);
+    right_spd = constrain(right_spd, -110, 0);
+    if (lagged_base < 35.0f) entry_brake_until = 0;
+  }
   prev_error = error;
 }
 
@@ -1501,7 +1614,7 @@ void setup() {
       RISING
   );
 
-  Serial.begin(9600);
+  Serial.begin(115200);
 
   delay(2000);
 
